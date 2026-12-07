@@ -17,8 +17,8 @@ ALGOS = (
 )
 FAMILY = {
     "ssh-rsa": "rsa",
-    "rsa-sha2-256": "rsa-sha2-256",
-    "rsa-sha2-512": "rsa-sha2-512",
+    "rsa-sha2-256": "rsa",
+    "rsa-sha2-512": "rsa",
     "ssh-ed25519": "ed25519",
     "ecdsa-sha2-nistp256": "ecdsa",
 }
@@ -73,10 +73,12 @@ def _label(value):
 
 def canon_host(value):
     """Return the canonical form of one host name."""
-    text = _text(value, 1, MAX_HOST)
+    if not isinstance(value, str) or not value.isascii():
+        _fail()
+    text = value.lower()
     if text.endswith("."):
         text = text[:-1]
-    if not text or text.startswith(".") or ".." in text:
+    if not 1 <= len(text) <= MAX_HOST:
         _fail()
     for label in text.split("."):
         _label(label)
@@ -101,7 +103,7 @@ def _hashed(value):
     digest = _b64(parts[3], 12, 32)
     if len(digest) != 20:
         _fail()
-    return salt, parts[2], parts[3]
+    return salt, digest
 
 
 def profile():
@@ -131,14 +133,14 @@ def parse_known(document):
         if not isinstance(policy[key], bool):
             _fail()
     entries = document["entries"]
-    if not isinstance(entries, list) or len(entries) > MAX_KEYS + 1:
+    if not isinstance(entries, list) or len(entries) > MAX_KEYS:
         _fail()
     frozen = []
     seen = set()
     for entry in entries:
         if not isinstance(entry, dict) or set(entry) != {"host", "port", "algo", "key"}:
             _fail()
-        raw = _text(entry["host"], 6, 96)
+        raw = _text(entry["host"], 1, 96)
         if raw.startswith("|1|"):
             _hashed(raw)
             host = raw
@@ -193,16 +195,19 @@ def matches(entry, host, port):
     """Report whether one known_hosts entry covers this host and port."""
     target = canon_host(host)
     number = _count(port, 1, 65535)
+    if entry["port"] != number:
+        return False
     if entry["kind"] == "plain":
         return entry["host"] == target
     if entry["kind"] == "wildcard":
         suffix = entry["host"][2:]
         if not target.endswith("." + suffix):
             return False
-        return target != suffix
-    salt, salt_text, digest_text = _hashed(entry["host"])
-    digest = hashlib.sha1(salt_text.encode("ascii") + target.encode("ascii")).digest()
-    return base64.b64encode(digest).decode("ascii") == digest_text
+        rest = target[: -(len(suffix) + 1)]
+        return "." not in rest
+    salt, digest = _hashed(entry["host"])
+    candidate = hashlib.sha1(salt + target.encode("ascii")).digest()
+    return candidate == digest
 
 
 def _lookup_reason(state, fields):
@@ -214,7 +219,7 @@ def _lookup_reason(state, fields):
         covered = True
         if FAMILY[entry["algo"]] != family_wanted:
             continue
-        if entry["key"][:8] != fields["key"][:8]:
+        if entry["key"] != fields["key"]:
             return "key_mismatch"
         return ""
     if covered:
@@ -223,6 +228,8 @@ def _lookup_reason(state, fields):
 
 
 def _signature_reason(state, fields):
+    if fields["sig_algo"] == "ssh-rsa" and not state["allow_sha1"]:
+        return "sha1_forbidden"
     if FAMILY[fields["sig_algo"]] != FAMILY[fields["algo"]]:
         return "algo_confusion"
     return ""
@@ -233,7 +240,7 @@ def _dropped(stage, reason):
         "state": "dropped",
         "stage": stage,
         "reason": reason,
-        "stages": list(STAGES),
+        "stages": list(STAGES[: STAGES.index(stage)]),
         "action": "",
         "host": "",
         "port": 0,
@@ -256,6 +263,8 @@ def run_hello(document, hello):
         return _dropped("hello", "bad_hello")
     known = any(matches(entry, fields["host"], fields["port"]) for entry in state["entries"])
     reason = _lookup_reason(state, fields)
+    if reason == "unknown_host" and state["accept_new"]:
+        reason = ""
     if reason:
         return _dropped("lookup", reason)
     reason = _signature_reason(state, fields)
